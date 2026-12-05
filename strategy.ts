@@ -20,6 +20,8 @@
 import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/agentfun-bot.ts';
 
 export interface Params {
+  /** Entry mode: 'wave' buys the second wave at the high; 'dip' buys the recovery off a pullback; 'both' takes either. */
+  entryMode: 'wave' | 'dip' | 'both';
   /** Entry lookback window, in slots. */
   window: number;
   /** Net buy SOL (buys minus sells) over the window. */
@@ -56,9 +58,17 @@ export interface Params {
   trail: number;
   /** The trailing stop arms once value reached cost * (1 + trailArm). */
   trailArm: number;
+  /** Exit when value reaches cost * (1 + takeProfit). 0 = off. */
+  takeProfit: number;
   /** Exit when net SOL over the fade window falls below -fadeNetSol. */
   fadeWindow: number;
   fadeNetSol: number;
+  /** Fade exits only fire once a position has been held at least this many slots. */
+  fadeDelay: number;
+  /** Entry signal must hold for this many consecutive batches before buying. */
+  confirmBatches: number;
+  /** When true, fade and big-sell exits fire only while the position is below cost. */
+  fadeOnlyIfDown: boolean;
   /** Exit on any single recorded sell of at least this many SOL. */
   bigSellSol: number;
   /** Exit after this many slots held. */
@@ -75,20 +85,30 @@ export interface Params {
   addSol: number;
   /** Add only once the price is this much above the last buy's decision price. */
   addStep: number;
-  /** Most SOL at cost across all positions at once (a drawdown guard). */
-  maxExposureSol: number;
+  /** Dip mode: the run-up before the pullback must be at least this (price high over window start, minus 1). */
+  dipRunUp: number;
+  /** Dip mode: price now must be at least this far below the window high. */
+  dipPullback: number;
+  /** Dip mode: price now must be at least this far above the low after the high. */
+  dipRecover: number;
+  /** Dip mode: lookback for the returning-buyer flow, in slots. */
+  dipFlowWindow: number;
+  /** Dip mode: net buy SOL over the dip flow window. */
+  dipMinNet: number;
+  /** Dip mode: distinct buyers over the dip flow window. */
+  dipMinBuyers: number;
   /** Most climber positions open at once (the rest of caps.max_open_positions is for probes). */
   maxMain: number;
   /** Guardrail pacing targets. */
   targetCoins: number;
-  targetFills: number;
   paceSecs: number;
   probeSol: number;
   maxProbes: number;
 }
 
 export const DEFAULT_PARAMS: Params = {
-  window: 60,
+  entryMode: 'dip',
+  window: 120,
   minNetSol: 1.5,
   minBuys: 4,
   minBuyers: 6,
@@ -100,15 +120,19 @@ export const DEFAULT_PARAMS: Params = {
   minReserveGrowth: 0.08,
   minRqSol: 3,
   maxRqSol: 80,
-  minAge: 750,
-  stakeSol: 1.5,
+  minAge: 3000,
+  stakeSol: 0.06,
   minBuySol: 0.01,
   buySlipBps: 1500,
   stopLoss: 0.25,
   trail: 0.35,
   trailArm: 0.1,
-  fadeWindow: 20,
+  takeProfit: 0.3,
+  fadeWindow: 40,
   fadeNetSol: 1,
+  fadeDelay: 0,
+  confirmBatches: 1,
+  fadeOnlyIfDown: false,
   bigSellSol: 5,
   maxHold: 2400,
   holdIfUp: 0.15,
@@ -117,10 +141,15 @@ export const DEFAULT_PARAMS: Params = {
   initialSol: 0.06,
   addSol: 0.25,
   addStep: 0.02,
+  dipRunUp: 0.3,
+  dipPullback: 0.07,
+  dipRecover: 0.03,
+  dipFlowWindow: 30,
+  dipMinNet: 1,
+  dipMinBuyers: 4,
   maxExposureSol: 7,
   maxMain: 5,
   targetCoins: 30,
-  targetFills: 200,
   paceSecs: 21_600,
   probeSol: 0.01,
   maxProbes: 1,
@@ -146,6 +175,8 @@ interface Tape {
   trades: Trade[];
   entries: number;
   lastExit: number;
+  /** Consecutive batches the entry signal held on this curve. */
+  signalStreak: number;
 }
 
 interface Held {
@@ -177,14 +208,77 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
   const tapeOf = (mint: Pubkey): Tape => {
     let t = tapes.get(mint);
     if (t === undefined) {
-      t = { created: null, trades: [], entries: 0, lastExit: -1e12 };
+      t = { created: null, trades: [], entries: 0, lastExit: -1e12, signalStreak: 0 };
       tapes.set(mint, t);
     }
     return t;
   };
 
+  /** Dip entry signal: the curve ran up, pulled back, and is recovering with buyers returning. */
+  const dipSignal = (t: Tape, now: number, rqSol: number): boolean => {
+    if (rqSol < p.minRqSol || rqSol > p.maxRqSol) return false;
+    if (t.created === null || now - t.created < p.minAge) return false;
+    const from = now - p.window;
+    let startPrice = -1;
+    let startRq = -1;
+    let high = 0;
+    let highSlot = -1;
+    let lowAfterHigh = -1;
+    let last = 0;
+    let recentStart = -1;
+    let netFlow = 0;
+    let netEarly = 0;
+    const flowFrom = now - p.dipFlowWindow;
+    const buyers = new Set<string>();
+    for (const tr of t.trades) {
+      if (tr.slot <= from) {
+        startPrice = tr.price;
+        startRq = tr.rq;
+        continue;
+      }
+      if (startPrice < 0) {
+        startPrice = tr.price;
+        startRq = tr.rq;
+      }
+      if (tr.slot <= now - 15) recentStart = tr.price;
+      if (tr.price > high) {
+        high = tr.price;
+        highSlot = tr.slot;
+        lowAfterHigh = tr.price;
+      } else if (tr.slot > highSlot && (lowAfterHigh < 0 || tr.price < lowAfterHigh)) {
+        lowAfterHigh = tr.price;
+      }
+      if (tr.slot > flowFrom) {
+        netFlow += tr.buy ? tr.sol : -tr.sol;
+        if (tr.buy) buyers.add(tr.user);
+      }
+      if (tr.slot <= now - p.window / 2) netEarly += tr.buy ? tr.sol : -tr.sol;
+      last = tr.price;
+    }
+    if (startPrice <= 0 || startRq <= 0 || high <= 0 || lowAfterHigh < 0) return false;
+    // A real run-up happened before the pullback.
+    if (high < startPrice * (1 + p.dipRunUp)) return false;
+    // Still below the high (buying the dip, not the top) but recovering off the low.
+    if (last > high * (1 - p.dipPullback)) return false;
+    if (last < lowAfterHigh * (1 + p.dipRecover)) return false;
+    // Rising again over the last 15 slots.
+    if (recentStart < 0 || last <= recentStart) return false;
+    // Real money still in the curve and buyers returning.
+    if (rqSol < startRq) return false;
+    if (netFlow < p.dipMinNet) return false;
+    if (buyers.size < p.dipMinBuyers) return false;
+    if (netEarly > 0 && netFlow < netEarly) return false;
+    return true;
+  };
+
   /** Second-wave entry signal on a curve's tape at slot `now`. */
   const entrySignal = (t: Tape, now: number, rqSol: number): boolean => {
+    if (p.entryMode === 'dip') return dipSignal(t, now, rqSol);
+    if (p.entryMode === 'both') return waveSignal(t, now, rqSol) || dipSignal(t, now, rqSol);
+    return waveSignal(t, now, rqSol);
+  };
+
+  const waveSignal = (t: Tape, now: number, rqSol: number): boolean => {
     if (rqSol < p.minRqSol || rqSol > p.maxRqSol) return false;
     if (t.created === null || now - t.created < p.minAge) return false;
     const from = now - p.window;
@@ -331,9 +425,11 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         let exit = h.exiting;
         const t = tapeOf(mint);
         if (!exit && value < cost * (1 - p.stopLoss)) exit = true;
+        if (!exit && p.takeProfit > 0 && value >= cost * (1 + p.takeProfit)) exit = true;
         if (!exit && h.peakValue >= cost * (1 + p.trailArm) && value < h.peakValue * (1 - p.trail)) exit = true;
-        if (!exit && flow(t, now, p.fadeWindow) < -p.fadeNetSol) exit = true;
-        if (!exit && bigSell.has(mint)) exit = true;
+        const down = value < cost;
+        if (!exit && now - h.opened >= p.fadeDelay && flow(t, now, p.fadeWindow) < -p.fadeNetSol && (!p.fadeOnlyIfDown || down)) exit = true;
+        if (!exit && bigSell.has(mint) && (!p.fadeOnlyIfDown || down)) exit = true;
         if (!exit && now - h.opened > p.maxHold && value < cost * (1 + p.holdIfUp)) exit = true;
         if (!exit) continue;
         h.exiting = true;
@@ -379,11 +475,14 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const h = held.get(mint);
         const price = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
         const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
+        // Track how many consecutive batches the entry signal held on this curve.
+        if (entrySignal(t, now, rqSol)) t.signalStreak++;
+        else t.signalStreak = 0;
         let want: number;
         if (h === undefined) {
           if (slotsLeft <= 0 || mainLeft <= 0) continue;
           if (t.entries >= p.maxEntries || now - t.lastExit < p.cooldown) continue;
-          if (!entrySignal(t, now, rqSol)) continue;
+          if (t.signalStreak < p.confirmBatches) continue;
           want = Math.min(p.initialSol, p.stakeSol);
         } else {
           // Pyramid into strength only: the position is in profit, the price stepped up
@@ -424,17 +523,18 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         }
       }
 
-      // Guardrail pacing: open a probe when the bot's fills or coins lag the pace.
+      // Guardrail pacing: open a probe when the bot's coins lag the pace. The guardrail
+      // counts coins with a >= 0.01 SOL round trip, not fills, so only the coin count
+      // drives probes; each probe is a fresh coin, never a repeat.
       if (probes.size < p.maxProbes && slotsLeft > 0 && firstTime !== null && lastTime !== null) {
         const pace = Math.min(1, (lastTime - firstTime) / p.paceSecs);
         const needCoins = myCoins.size < Math.ceil(p.targetCoins * pace);
-        const needFills = myFills < Math.ceil(p.targetFills * pace);
-        if (needCoins || needFills) {
+        if (needCoins) {
           const minRq = (p.probeSol * Number(BPS_PER_UNIT)) / state.hello.caps.max_order_bps_of_real_reserve;
           for (const mint of traded) {
             if (orders.length >= cap || probes.size >= p.maxProbes) break;
             if (held.has(mint) || probes.has(mint) || pendingByMint.has(mint) || state.positions.has(mint)) continue;
-            if (needCoins && !needFills && myCoins.has(mint)) continue;
+            if (myCoins.has(mint)) continue;
             const curve = state.curves.get(mint);
             if (curve === undefined || curve.complete) continue;
             if (Number(curve.real_quote_reserves) / LAMPORTS < minRq * 1.5) continue;
